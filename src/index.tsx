@@ -1,6 +1,5 @@
 import { Hono } from 'hono'
 import { cors } from 'hono/cors'
-import { jwt, sign } from 'hono/jwt'
 import { serveStatic } from 'hono/cloudflare-workers'
 
 type Bindings = {
@@ -20,6 +19,34 @@ app.use('*', cors({ origin: '*', allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 
 // ─── Static Files ─────────────────────────────────────────────────────────────
 app.use('/static/*', serveStatic({ root: './' }))
 
+// ─── JWT Helpers (pure Web Crypto — works in Cloudflare Workers) ───────────────
+function b64url(buf: ArrayBuffer): string {
+  return btoa(String.fromCharCode(...new Uint8Array(buf)))
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '')
+}
+function b64urlDecode(s: string): Uint8Array {
+  s = s.replace(/-/g, '+').replace(/_/g, '/')
+  while (s.length % 4) s += '='
+  return Uint8Array.from(atob(s), c => c.charCodeAt(0))
+}
+async function jwtSign(payload: object, secret: string): Promise<string> {
+  const enc = new TextEncoder()
+  const header = b64url(enc.encode(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).buffer as ArrayBuffer)
+  const body = b64url(enc.encode(JSON.stringify(payload)).buffer as ArrayBuffer)
+  const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(`${header}.${body}`))
+  return `${header}.${body}.${b64url(sig)}`
+}
+async function jwtVerify(token: string, secret: string): Promise<any> {
+  const parts = token.split('.')
+  if (parts.length !== 3) throw new Error('Invalid token')
+  const enc = new TextEncoder()
+  const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify'])
+  const valid = await crypto.subtle.verify('HMAC', key, b64urlDecode(parts[2]), enc.encode(`${parts[0]}.${parts[1]}`))
+  if (!valid) throw new Error('Invalid signature')
+  return JSON.parse(new TextDecoder().decode(b64urlDecode(parts[1])))
+}
+
 // ─── Auth Middleware ───────────────────────────────────────────────────────────
 const authMiddleware = async (c: any, next: any) => {
   const auth = c.req.header('Authorization')
@@ -29,7 +56,7 @@ const authMiddleware = async (c: any, next: any) => {
   const token = auth.slice(7)
   try {
     const secret = c.env?.JWT_SECRET || 'projectflow_secret_2024_secure'
-    const payload = await import('hono/jwt').then(m => m.verify(token, secret)) as any
+    const payload = await jwtVerify(token, secret)
     c.set('jwtPayload', payload)
     await next()
   } catch {
@@ -47,7 +74,6 @@ const teacherMiddleware = async (c: any, next: any) => {
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 function hashPassword(password: string): string {
-  // Simple hash for demo — use bcrypt in production
   return btoa(`${password}:projectflow_salt`)
 }
 
@@ -72,7 +98,7 @@ app.post('/api/auth/register', async (c) => {
     ).bind(name, email, hash, role, department || null).run()
     const userId = result.meta.last_row_id
     const secret = c.env?.JWT_SECRET || 'projectflow_secret_2024_secure'
-    const token = await sign({ id: userId, email, role, name }, secret)
+    const token = await jwtSign({ id: userId, email, role, name }, secret)
     // Create welcome notification
     await db.prepare(
       'INSERT INTO notifications (user_id, title, message, type) VALUES (?, ?, ?, ?)'
@@ -92,7 +118,7 @@ app.post('/api/auth/login', async (c) => {
     if (!user) return c.json({ error: 'Invalid email or password' }, 401)
     if (!checkPassword(password, user.password_hash)) return c.json({ error: 'Invalid email or password' }, 401)
     const secret = c.env?.JWT_SECRET || 'projectflow_secret_2024_secure'
-    const token = await sign({ id: user.id, email: user.email, role: user.role, name: user.name }, secret)
+    const token = await jwtSign({ id: user.id, email: user.email, role: user.role, name: user.name }, secret)
     return c.json({
       token,
       user: { id: user.id, name: user.name, email: user.email, role: user.role, department: user.department, avatar: user.avatar }
@@ -1592,6 +1618,8 @@ function switchAuthTab(tab) {
 
 async function handleLogin(e) {
   e.preventDefault();
+  const btn = e.target.querySelector('button[type=submit]');
+  if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Logging in...'; }
   const email = document.getElementById('login-email').value;
   const password = document.getElementById('login-password').value;
   try {
@@ -1602,12 +1630,16 @@ async function handleLogin(e) {
     await loadInitialData();
     render();
   } catch(err) {
-    document.getElementById('auth-error').textContent = err.message;
+    const errEl = document.getElementById('auth-error');
+    if (errEl) errEl.textContent = err.message || 'Login failed. Please try again.';
+    if (btn) { btn.disabled = false; btn.innerHTML = '<i class="fas fa-sign-in-alt"></i> Login'; }
   }
 }
 
 async function handleRegister(e) {
   e.preventDefault();
+  const btn = e.target.querySelector('button[type=submit]');
+  if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Creating...'; }
   const name = document.getElementById('reg-name').value;
   const email = document.getElementById('reg-email').value;
   const password = document.getElementById('reg-password').value;
@@ -1621,7 +1653,9 @@ async function handleRegister(e) {
     await loadInitialData();
     render();
   } catch(err) {
-    document.getElementById('auth-error').textContent = err.message;
+    const errEl = document.getElementById('auth-error');
+    if (errEl) errEl.textContent = err.message || 'Registration failed. Please try again.';
+    if (btn) { btn.disabled = false; btn.innerHTML = '<i class="fas fa-user-plus"></i> Create Account'; }
   }
 }
 
@@ -1959,22 +1993,17 @@ function renderHeatmap() {
 
 // ─────────────────────────────── DATA LOADING ─────────────────────────────────
 async function loadInitialData() {
-  try {
-    const [me, projects, notifications] = await Promise.all([
-      api.get('/auth/me'),
-      api.get('/projects'),
-      api.get('/notifications'),
-    ]);
-    state.user = me;
-    state.projects = projects;
-    state.notifications = notifications;
-    state.unreadCount = notifications.filter(n => !n.is_read).length;
-    if (['teacher','admin'].includes(me.role)) {
-      await Promise.all([loadAnalytics(), loadStudents()]);
-    }
-  } catch(e) {
-    console.error(e);
-    logout();
+  const [me, projects, notifications] = await Promise.all([
+    api.get('/auth/me'),
+    api.get('/projects'),
+    api.get('/notifications'),
+  ]);
+  state.user = me;
+  state.projects = projects;
+  state.notifications = notifications;
+  state.unreadCount = notifications.filter(n => !n.is_read).length;
+  if (['teacher','admin'].includes(me.role)) {
+    await Promise.all([loadAnalytics(), loadStudents()]);
   }
 }
 
@@ -2006,6 +2035,7 @@ async function init() {
     try {
       await loadInitialData();
     } catch(e) {
+      console.warn('Session expired, clearing token:', e);
       state.token = null;
       localStorage.removeItem('pf_token');
     }
