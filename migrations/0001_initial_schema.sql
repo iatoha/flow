@@ -96,3 +96,8 @@ CREATE INDEX IF NOT EXISTS idx_updates_user ON updates(user_id);
 CREATE INDEX IF NOT EXISTS idx_comments_update ON comments(update_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id);
 CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id);
+
+-- v2 columns (safe to run multiple times)
+ALTER TABLE users ADD COLUMN avatar_color TEXT;
+ALTER TABLE users ADD COLUMN bio TEXT;
+ALTER TABLE users ADD COLUMN updated_at DATETIME DEFAULT CURRENT_TIMESTAMP;

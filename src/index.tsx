@@ -473,6 +473,144 @@ app.get('/api/students', authMiddleware, teacherMiddleware, async (c) => {
   return c.json(students.results)
 })
 
+// === PROFILE ===
+app.put('/api/profile', authMiddleware, async (c) => {
+  try {
+    const user = c.get('jwtPayload')
+    const db = c.env.DB
+    const { name, department, avatar_color, bio } = await c.req.json()
+    await db.prepare(
+      'UPDATE users SET name=?, department=?, avatar_color=?, bio=?, updated_at=CURRENT_TIMESTAMP WHERE id=?'
+    ).bind(name || '', department || null, avatar_color || null, bio || null, user.id).run()
+    return c.json({ message: 'Profile updated' })
+  } catch (e: any) { return c.json({ error: e.message }, 500) }
+})
+
+app.put('/api/profile/password', authMiddleware, async (c) => {
+  try {
+    const user = c.get('jwtPayload')
+    const db = c.env.DB
+    const { current_password, new_password } = await c.req.json()
+    const dbUser = await db.prepare('SELECT password_hash FROM users WHERE id=?').bind(user.id).first() as any
+    if (!dbUser) return c.json({ error: 'User not found' }, 404)
+    // demo users can always change
+    if (!dbUser.password_hash.startsWith('demo_')) {
+      const enc = new TextEncoder()
+      const expected = btoa(String.fromCharCode(...enc.encode(`${current_password}:projectflow_salt`)))
+      if (expected !== dbUser.password_hash) return c.json({ error: 'Current password incorrect' }, 400)
+    }
+    const newHash = btoa(`${new_password}:projectflow_salt`)
+    await db.prepare('UPDATE users SET password_hash=? WHERE id=?').bind(newHash, user.id).run()
+    return c.json({ message: 'Password changed' })
+  } catch (e: any) { return c.json({ error: e.message }, 500) }
+})
+
+// === SEARCH ===
+app.get('/api/search', authMiddleware, async (c) => {
+  try {
+    const user = c.get('jwtPayload')
+    const db = c.env.DB
+    const q = c.req.query('q') || ''
+    if (q.length < 2) return c.json({ projects: [], updates: [] })
+    const like = `%${q}%`
+    const isTeacher = ['teacher','admin'].includes(user.role)
+    const projectsQ = isTeacher
+      ? db.prepare(`SELECT p.*, u.name as owner_name FROM projects p JOIN users u ON p.owner_id=u.id WHERE p.title LIKE ? OR p.description LIKE ? ORDER BY p.created_at DESC LIMIT 10`).bind(like, like)
+      : db.prepare(`SELECT p.*, u.name as owner_name FROM projects p JOIN users u ON p.owner_id=u.id WHERE p.owner_id=? AND (p.title LIKE ? OR p.description LIKE ?) ORDER BY p.created_at DESC LIMIT 10`).bind(user.id, like, like)
+    const updatesQ = isTeacher
+      ? db.prepare(`SELECT u.*, p.title as project_title, us.name as author_name FROM updates u JOIN projects p ON u.project_id=p.id JOIN users us ON u.user_id=us.id WHERE u.message LIKE ? ORDER BY u.created_at DESC LIMIT 10`).bind(like)
+      : db.prepare(`SELECT u.*, p.title as project_title, us.name as author_name FROM updates u JOIN projects p ON u.project_id=p.id JOIN users us ON u.user_id=us.id WHERE u.user_id=? AND u.message LIKE ? ORDER BY u.created_at DESC LIMIT 10`).bind(user.id, like)
+    const [projects, updates] = await Promise.all([projectsQ.all(), updatesQ.all()])
+    return c.json({ projects: projects.results, updates: updates.results })
+  } catch (e: any) { return c.json({ error: e.message }, 500) }
+})
+
+// === BULK APPROVE (teacher) ===
+app.post('/api/projects/bulk-approve', authMiddleware, teacherMiddleware, async (c) => {
+  try {
+    const db = c.env.DB
+    const { ids } = await c.req.json()
+    if (!ids || !ids.length) return c.json({ error: 'No IDs provided' }, 400)
+    for (const id of ids) {
+      await db.prepare("UPDATE projects SET status='approved', updated_at=CURRENT_TIMESTAMP WHERE id=?").bind(id).run()
+      const project = await db.prepare('SELECT owner_id, title FROM projects WHERE id=?').bind(id).first() as any
+      if (project) {
+        await db.prepare('INSERT INTO notifications (user_id, title, message, type) VALUES (?,?,?,?)')
+          .bind(project.owner_id, 'Project Approved!', `Your project "${project.title}" has been approved!`, 'success').run()
+      }
+    }
+    return c.json({ message: `${ids.length} project(s) approved` })
+  } catch (e: any) { return c.json({ error: e.message }, 500) }
+})
+
+// === DELETE PROJECT ===
+app.delete('/api/projects/:id', authMiddleware, async (c) => {
+  try {
+    const user = c.get('jwtPayload')
+    const db = c.env.DB
+    const id = c.req.param('id')
+    const project = await db.prepare('SELECT * FROM projects WHERE id=?').bind(id).first() as any
+    if (!project) return c.json({ error: 'Not found' }, 404)
+    if (project.owner_id !== user.id && !['teacher','admin'].includes(user.role)) return c.json({ error: 'Forbidden' }, 403)
+    await db.prepare('DELETE FROM updates WHERE project_id=?').bind(id).run()
+    await db.prepare('DELETE FROM tasks WHERE project_id=?').bind(id).run()
+    await db.prepare('DELETE FROM projects WHERE id=?').bind(id).run()
+    return c.json({ message: 'Project deleted' })
+  } catch (e: any) { return c.json({ error: e.message }, 500) }
+})
+
+// === PRODUCTIVITY SCORE ===
+app.get('/api/productivity/:userId', authMiddleware, async (c) => {
+  try {
+    const db = c.env.DB
+    const uid = c.req.param('userId')
+    const [updates7, updates30, tasksCompleted, avgProgress, streak] = await Promise.all([
+      db.prepare(`SELECT COUNT(*) as cnt FROM updates WHERE user_id=? AND created_at >= date('now','-7 days')`).bind(uid).first(),
+      db.prepare(`SELECT COUNT(*) as cnt FROM updates WHERE user_id=? AND created_at >= date('now','-30 days')`).bind(uid).first(),
+      db.prepare(`SELECT COUNT(*) as cnt FROM tasks WHERE user_id=? AND status='completed'`).bind(uid).first(),
+      db.prepare(`SELECT AVG(progress_percentage) as avg FROM updates WHERE user_id=?`).bind(uid).first(),
+      db.prepare(`SELECT COUNT(DISTINCT date(created_at)) as days FROM updates WHERE user_id=? AND created_at >= date('now','-7 days')`).bind(uid).first(),
+    ])
+    const u7 = (updates7 as any)?.cnt || 0
+    const u30 = (updates30 as any)?.cnt || 0
+    const tc = (tasksCompleted as any)?.cnt || 0
+    const avg = Math.round((avgProgress as any)?.avg || 0)
+    const streakDays = (streak as any)?.days || 0
+    const score = Math.min(100, (u7 * 10) + (tc * 5) + (streakDays * 8) + Math.round(avg * 0.2))
+    return c.json({ updates7: u7, updates30: u30, tasksCompleted: tc, avgProgress: avg, streakDays, score })
+  } catch (e: any) { return c.json({ error: e.message }, 500) }
+})
+
+// === PROJECT REPORT (summary for export) ===
+app.get('/api/projects/:id/report', authMiddleware, async (c) => {
+  try {
+    const db = c.env.DB
+    const id = c.req.param('id')
+    const [project, updates, tasks, comments] = await Promise.all([
+      db.prepare(`SELECT p.*, u.name as owner_name, u.email as owner_email, u.department FROM projects p JOIN users u ON p.owner_id=u.id WHERE p.id=?`).bind(id).first(),
+      db.prepare(`SELECT u.*, us.name as author_name FROM updates u JOIN users us ON u.user_id=us.id WHERE u.project_id=? ORDER BY u.created_at ASC`).bind(id).all(),
+      db.prepare(`SELECT t.*, u.name as assignee_name FROM tasks t JOIN users u ON t.user_id=u.id WHERE t.project_id=? ORDER BY t.created_at ASC`).bind(id).all(),
+      db.prepare(`SELECT c.*, u.name as author_name FROM comments c JOIN users u ON c.user_id=u.id JOIN updates up ON c.update_id=up.id WHERE up.project_id=? ORDER BY c.created_at ASC`).bind(id).all(),
+    ])
+    return c.json({ project, updates: updates.results, tasks: tasks.results, comments: comments.results })
+  } catch (e: any) { return c.json({ error: e.message }, 500) }
+})
+
+// === UPDATE PROFILE SCHEMA (add columns if missing) ===
+app.get('/api/admin/migrate', authMiddleware, teacherMiddleware, async (c) => {
+  const db = c.env.DB
+  try {
+    await db.prepare('ALTER TABLE users ADD COLUMN avatar_color TEXT').run()
+  } catch {}
+  try {
+    await db.prepare('ALTER TABLE users ADD COLUMN bio TEXT').run()
+  } catch {}
+  try {
+    await db.prepare('ALTER TABLE users ADD COLUMN updated_at DATETIME DEFAULT CURRENT_TIMESTAMP').run()
+  } catch {}
+  return c.json({ message: 'Migration done' })
+})
+
 // === FRONTEND ===
 app.get('*', async (c) => {
   return c.html(getHTML())
@@ -712,7 +850,9 @@ function renderSidebar() {
     { view: 'updates', icon: 'fas fa-edit', label: 'Daily Updates' },
     { view: 'tasks', icon: 'fas fa-tasks', label: 'My Tasks' },
     { view: 'timeline', icon: 'fas fa-stream', label: 'Timeline' },
+    { view: 'search', icon: 'fas fa-search', label: 'Search' },
     { view: 'notifications', icon: 'fas fa-bell', label: 'Notifications' },
+    { view: 'profile', icon: 'fas fa-user-circle', label: 'My Profile' },
   ];
   const teacherLinks = [
     { view: 'dashboard', icon: 'fas fa-chart-line', label: 'Dashboard' },
@@ -720,7 +860,9 @@ function renderSidebar() {
     { view: 'monitoring', icon: 'fas fa-eye', label: 'Progress Monitor' },
     { view: 'students', icon: 'fas fa-users', label: 'Students' },
     { view: 'analytics', icon: 'fas fa-chart-bar', label: 'Analytics' },
+    { view: 'search', icon: 'fas fa-search', label: 'Search' },
     { view: 'notifications', icon: 'fas fa-bell', label: 'Notifications' },
+    { view: 'profile', icon: 'fas fa-user-circle', label: 'My Profile' },
   ];
   const links = isTeacher ? teacherLinks : studentLinks;
   const initials = state.user?.name?.split(' ').map(n => n[0]).join('').toUpperCase().slice(0,2) || 'U';
@@ -752,12 +894,15 @@ function renderSidebar() {
             <div style="color:#475569;font-size:11px">\${state.user?.role}</div>
           </div>
         </div>
-        <div style="display:flex;gap:8px">
-          <button onclick="toggleTheme()" class="btn btn-secondary" style="flex:1;font-size:12px;padding:6px;justify-content:center">
+        <div style="display:flex;gap:6px">
+          <button onclick="navigate('search')" class="btn btn-secondary" style="flex:1;font-size:11px;padding:6px;justify-content:center" title="Search">
+            <i class="fas fa-search"></i>
+          </button>
+          <button onclick="toggleTheme()" class="btn btn-secondary" style="flex:1;font-size:11px;padding:6px;justify-content:center" title="Toggle theme">
             <i class="fas fa-\${state.theme === 'dark' ? 'sun' : 'moon'}"></i>
           </button>
-          <button onclick="logout()" class="btn btn-secondary" style="flex:1;font-size:12px;padding:6px;justify-content:center">
-            <i class="fas fa-sign-out-alt"></i> Logout
+          <button onclick="logout()" class="btn btn-secondary" style="flex:1;font-size:11px;padding:6px;justify-content:center" title="Logout">
+            <i class="fas fa-sign-out-alt"></i>
           </button>
         </div>
       </div>
@@ -780,6 +925,8 @@ function renderView() {
     case 'students': return renderStudents();
     case 'analytics': return renderAnalytics();
     case 'project-detail': return renderProjectDetail();
+    case 'search': return renderSearch();
+    case 'profile': return renderProfile();
     default: return '<div>Not found</div>';
   }
 }
@@ -860,14 +1007,21 @@ function statCard(icon, color, value, label) {
 
 function renderProjectCard(p) {
   const techStack = safeJSON(p.tech_stack, []);
+  const isOverdue = p.status === 'approved' && dayjs(p.expected_completion).isBefore(dayjs()) && p.completion_percentage < 100;
+  const daysLeft = dayjs(p.expected_completion).diff(dayjs(), 'day');
+  const urgentSoon = !isOverdue && daysLeft >= 0 && daysLeft <= 7 && p.status === 'approved';
   return \`
-    <div class="card" style="margin-bottom:14px;cursor:pointer" onclick="openProjectDetail(\${p.id})">
+    <div class="card" style="margin-bottom:14px;cursor:pointer;\${isOverdue?'border-left:3px solid #ef4444':urgentSoon?'border-left:3px solid #f59e0b':''}" onclick="openProjectDetail(\${p.id})">
       <div style="display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:10px">
-        <div>
+        <div style="flex:1;min-width:0;margin-right:10px">
           <h3 style="font-size:15px;font-weight:700">\${p.title}</h3>
           <p style="font-size:13px;color:var(--sub);margin-top:4px">\${p.description?.slice(0,80)}...</p>
         </div>
-        <span class="badge badge-\${p.status}">\${p.status}</span>
+        <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px;flex-shrink:0">
+          <span class="badge badge-\${p.status}">\${p.status}</span>
+          \${isOverdue ? '<span class="badge" style="background:#fee2e2;color:#991b1b">🔴 Overdue</span>' : ''}
+          \${urgentSoon ? \`<span class="badge" style="background:#fef3c7;color:#92400e">⚡ \${daysLeft}d left</span>\` : ''}
+        </div>
       </div>
       <div style="margin-bottom:12px">
         \${techStack.slice(0,3).map(t => \`<span class="tag">\${t}</span>\`).join('')}
@@ -875,10 +1029,10 @@ function renderProjectCard(p) {
       </div>
       <div>
         <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--sub);margin-bottom:4px">
-          <span>Progress</span><span>\${p.completion_percentage||0}%</span>
+          <span>Progress</span><span style="font-weight:700;\${p.completion_percentage>=80?'color:#10b981':p.completion_percentage>=50?'color:#f59e0b':''}">\${p.completion_percentage||0}%</span>
         </div>
         <div class="progress-bar">
-          <div class="progress-fill" style="width:\${p.completion_percentage||0}%"></div>
+          <div class="progress-fill" style="width:\${p.completion_percentage||0}%;background:\${p.completion_percentage>=80?'linear-gradient(90deg,#10b981,#059669)':isOverdue?'linear-gradient(90deg,#ef4444,#dc2626)':'linear-gradient(90deg,var(--accent),var(--accent2))'}"></div>
         </div>
       </div>
       <div style="display:flex;justify-content:space-between;margin-top:10px;font-size:12px;color:var(--sub)">
@@ -892,18 +1046,28 @@ function renderProjectCard(p) {
 // ── PROJECTS VIEW ──────────────────────────────────────────────────────────────
 function renderProjects() {
   const projects = state.projects || [];
+  const filter = state.projectFilter || 'all';
+  const filtered = filter === 'all' ? projects : projects.filter(p => p.status === filter);
   return \`
     <div class="fade-in">
-      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:24px">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:18px;flex-wrap:wrap;gap:10px">
         <h1 style="font-size:22px;font-weight:800">My Projects</h1>
         <button class="btn btn-primary" onclick="openModal('new-project')">
           <i class="fas fa-plus"></i> New Project
         </button>
       </div>
-      \${projects.length === 0
-        ? \`<div class="empty-state card"><i class="fas fa-folder-open"></i><h3>No projects yet</h3><p>Submit your first project idea!</p><button class="btn btn-primary" style="margin-top:16px" onclick="openModal('new-project')"><i class="fas fa-plus"></i> Submit Project</button></div>\`
+      <div style="display:flex;gap:8px;margin-bottom:20px;flex-wrap:wrap">
+        \${['all','pending','approved','rejected'].map(s => \`
+          <button class="btn \${filter===s?'btn-primary':'btn-secondary'}" onclick="setProjectFilter('\${s}')">
+            \${s.charAt(0).toUpperCase()+s.slice(1)}
+            <span style="opacity:0.7;font-size:11px">(\${s==='all'?projects.length:projects.filter(p=>p.status===s).length})</span>
+          </button>
+        \`).join('')}
+      </div>
+      \${filtered.length === 0
+        ? \`<div class="empty-state card"><i class="fas fa-folder-open"></i><h3>No \${filter} projects</h3><p>Submit your first project idea!</p><button class="btn btn-primary" style="margin-top:16px" onclick="openModal('new-project')"><i class="fas fa-plus"></i> Submit Project</button></div>\`
         : \`<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:18px">
-            \${projects.map(renderProjectCard).join('')}
+            \${filtered.map(renderProjectCard).join('')}
           </div>\`
       }
     </div>
@@ -920,13 +1084,28 @@ function renderProjectDetail() {
   const tasks = state.currentTasks || [];
   return \`
     <div class="fade-in">
-      <div style="display:flex;align-items:center;gap:12px;margin-bottom:24px">
+      <div style="display:flex;align-items:center;gap:12px;margin-bottom:24px;flex-wrap:wrap">
         <button class="btn btn-secondary" onclick="navigate('projects')"><i class="fas fa-arrow-left"></i></button>
-        <div style="flex:1">
+        <div style="flex:1;min-width:200px">
           <h1 style="font-size:22px;font-weight:800">\${p.title}</h1>
           <p style="color:var(--sub);font-size:14px">\${p.description}</p>
         </div>
-        <span class="badge badge-\${p.status}" style="font-size:14px;padding:6px 14px">\${p.status}</span>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <span class="badge badge-\${p.status}" style="font-size:14px;padding:6px 14px">\${p.status}</span>
+          \${(p.owner_id === state.user?.id || ['teacher','admin'].includes(state.user?.role)) ? \`
+            <button class="btn btn-outline" onclick="openModal('edit-project')" style="font-size:13px;padding:7px 14px">
+              <i class="fas fa-edit"></i> Edit
+            </button>
+          \` : ''}
+          \${(p.owner_id === state.user?.id || ['teacher','admin'].includes(state.user?.role)) && p.status !== 'approved' ? \`
+            <button class="btn btn-danger" onclick="deleteProject(\${p.id})" style="font-size:13px;padding:7px 14px">
+              <i class="fas fa-trash"></i> Delete
+            </button>
+          \` : ''}
+          <button class="btn btn-secondary" onclick="printProjectReport(\${p.id})" style="font-size:13px;padding:7px 14px">
+            <i class="fas fa-file-export"></i> Export
+          </button>
+        </div>
       </div>
       <div style="display:grid;grid-template-columns:2fr 1fr;gap:20px">
         <div>
@@ -1240,55 +1419,75 @@ function renderReview() {
   const projects = state.projects || [];
   const pending = projects.filter(p => p.status === 'pending');
   const all = projects;
+  const filtered = all.filter(p => !state.reviewFilter || state.reviewFilter==='all' || p.status===state.reviewFilter);
   return \`
     <div class="fade-in">
-      <h1 style="font-size:22px;font-weight:800;margin-bottom:24px">Project Review Panel</h1>
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:20px;flex-wrap:wrap;gap:10px">
+        <h1 style="font-size:22px;font-weight:800">Project Review Panel</h1>
+        \${pending.length > 0 ? \`
+          <button class="btn btn-success" onclick="bulkApproveAll()" style="font-size:13px">
+            <i class="fas fa-check-double"></i> Approve All Pending (\${pending.length})
+          </button>
+        \` : ''}
+      </div>
       \${pending.length > 0 ? \`
-        <div style="background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.3);border-radius:10px;padding:12px 16px;margin-bottom:20px;display:flex;align-items:center;gap:10px">
-          <i class="fas fa-exclamation-circle" style="color:#f59e0b"></i>
-          <span style="font-size:14px;font-weight:600">\${pending.length} project(s) waiting for review</span>
+        <div style="background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.3);border-radius:10px;padding:12px 16px;margin-bottom:20px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
+          <div style="display:flex;align-items:center;gap:10px">
+            <i class="fas fa-exclamation-circle" style="color:#f59e0b"></i>
+            <span style="font-size:14px;font-weight:600">\${pending.length} project(s) waiting for review</span>
+          </div>
         </div>
       \` : ''}
-      <div style="display:flex;gap:10px;margin-bottom:20px;flex-wrap:wrap">
+      <div style="display:flex;gap:8px;margin-bottom:20px;flex-wrap:wrap">
         \${['all','pending','approved','rejected'].map(s => \`
           <button class="btn \${(state.reviewFilter||'all')===s?'btn-primary':'btn-secondary'}" onclick="setReviewFilter('\${s}')">
             \${s.charAt(0).toUpperCase()+s.slice(1)}
-            (\${s==='all'?all.length:all.filter(p=>p.status===s).length})
+            <span style="opacity:0.7;font-size:11px">(\${s==='all'?all.length:all.filter(p=>p.status===s).length})</span>
           </button>
         \`).join('')}
       </div>
-      \${all.filter(p => !state.reviewFilter || state.reviewFilter==='all' || p.status===state.reviewFilter)
-        .map(p => {
+      \${filtered.map(p => {
           const techStack = safeJSON(p.tech_stack, []);
           const teamMembers = safeJSON(p.team_members, []);
+          const isOverdue = p.status === 'approved' && dayjs(p.expected_completion).isBefore(dayjs());
           return \`
-            <div class="card" style="margin-bottom:16px">
-              <div style="display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:12px">
-                <div>
+            <div class="card" style="margin-bottom:16px;\${p.status==='pending'?'border-left:3px solid #f59e0b':''}">
+              <div style="display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:12px;flex-wrap:wrap;gap:8px">
+                <div style="flex:1;min-width:200px">
                   <h3 style="font-size:16px;font-weight:700">\${p.title}</h3>
-                  <p style="font-size:13px;color:var(--sub);margin-top:4px">\${p.description}</p>
+                  <p style="font-size:13px;color:var(--sub);margin-top:4px">\${p.description?.slice(0,120)}</p>
                 </div>
-                <span class="badge badge-\${p.status}">\${p.status}</span>
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  <span class="badge badge-\${p.status}">\${p.status}</span>
+                  \${isOverdue?'<span class="badge" style="background:#fee2e2;color:#991b1b">🔴 Overdue</span>':''}
+                </div>
               </div>
-              <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:12px;font-size:13px;margin-bottom:12px">
-                <div><span style="color:var(--sub)">Student:</span> \${p.owner_name}</div>
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;font-size:13px;margin-bottom:12px">
+                <div><span style="color:var(--sub)">Student:</span> <strong>\${p.owner_name}</strong></div>
                 <div><span style="color:var(--sub)">Dept:</span> \${p.department||'N/A'}</div>
                 <div><span style="color:var(--sub)">Due:</span> \${dayjs(p.expected_completion).format('MMM D, YYYY')}</div>
+                <div><span style="color:var(--sub)">Progress:</span> <strong>\${p.completion_percentage||0}%</strong></div>
               </div>
-              <div style="margin-bottom:12px">
+              <div style="margin-bottom:10px">
                 \${techStack.map(t => \`<span class="tag">\${t}</span>\`).join('')}
               </div>
               <div style="margin-bottom:12px;font-size:13px;color:var(--sub)">
-                Team: \${teamMembers.map(m => m.name).join(', ')}
+                <i class="fas fa-users"></i> Team: \${teamMembers.map(m => m.name).join(', ')}
               </div>
-              \${p.rejection_reason ? \`<div style="background:rgba(239,68,68,0.1);border-radius:8px;padding:8px 12px;font-size:13px;color:#ef4444;margin-bottom:12px">Rejection: \${p.rejection_reason}</div>\` : ''}
-              \${p.status === 'pending' ? \`
-                <div style="display:flex;gap:10px">
+              \${p.rejection_reason ? \`<div style="background:rgba(239,68,68,0.1);border-radius:8px;padding:8px 12px;font-size:13px;color:#ef4444;margin-bottom:12px"><i class="fas fa-times-circle"></i> Rejection: \${p.rejection_reason}</div>\` : ''}
+              \${p.completion_percentage > 0 ? \`
+                <div style="margin-bottom:12px">
+                  <div class="progress-bar"><div class="progress-fill" style="width:\${p.completion_percentage}%"></div></div>
+                </div>
+              \` : ''}
+              <div style="display:flex;gap:10px;flex-wrap:wrap">
+                \${p.status === 'pending' ? \`
                   <button class="btn btn-success" onclick="reviewProject(\${p.id},'approved')"><i class="fas fa-check"></i> Approve</button>
                   <button class="btn btn-danger" onclick="openRejectModal(\${p.id})"><i class="fas fa-times"></i> Reject</button>
-                  <button class="btn btn-outline" onclick="openProjectDetail(\${p.id})"><i class="fas fa-eye"></i> View Details</button>
-                </div>
-              \` : \`<button class="btn btn-outline" onclick="openProjectDetail(\${p.id})"><i class="fas fa-eye"></i> View Details</button>\`}
+                \` : ''}
+                <button class="btn btn-outline" onclick="openProjectDetail(\${p.id})"><i class="fas fa-eye"></i> View Details</button>
+                \${p.status === 'approved' ? \`<button class="btn btn-secondary" onclick="printProjectReport(\${p.id})"><i class="fas fa-file-export"></i> Report</button>\` : ''}
+              </div>
             </div>
           \`;
         }).join('') || '<div class="empty-state card"><i class="fas fa-clipboard-check"></i><h3>No projects found</h3></div>'
@@ -1355,35 +1554,58 @@ function renderMonitoring() {
 // ── STUDENTS ───────────────────────────────────────────────────────────────────
 function renderStudents() {
   const students = state.students || [];
+  const sorted = [...students].sort((a,b) => (b.update_count||0) - (a.update_count||0));
   return \`
     <div class="fade-in">
-      <h1 style="font-size:22px;font-weight:800;margin-bottom:24px">Students Overview</h1>
-      <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:16px">
-        \${students.map(s => \`
-          <div class="card">
-            <div style="display:flex;align-items:center;gap:12px;margin-bottom:14px">
-              <div class="avatar" style="width:44px;height:44px;font-size:16px">\${(s.name||'U').slice(0,2).toUpperCase()}</div>
-              <div>
-                <div style="font-weight:700;font-size:15px">\${s.name}</div>
-                <div style="font-size:12px;color:var(--sub)">\${s.email}</div>
-                <div style="font-size:12px;color:var(--sub)">\${s.department||'N/A'}</div>
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:24px">
+        <h1 style="font-size:22px;font-weight:800">Students Overview</h1>
+        <span style="font-size:14px;color:var(--sub)">\${students.length} student(s) enrolled</span>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:16px">
+        \${sorted.map((s,i) => {
+          const score = Math.min(100, (s.update_count||0)*8 + (s.project_count||0)*15);
+          const scoreColor = score >= 70 ? '#10b981' : score >= 40 ? '#f59e0b' : '#ef4444';
+          return \`
+            <div class="card">
+              <div style="display:flex;align-items:center;gap:12px;margin-bottom:14px">
+                \${i < 3 ? \`<div style="width:28px;height:28px;border-radius:50%;background:\${['linear-gradient(135deg,#f59e0b,#f97316)','linear-gradient(135deg,#94a3b8,#64748b)','linear-gradient(135deg,#d97706,#b45309)'][i]};display:flex;align-items:center;justify-content:center;font-weight:800;color:white;font-size:12px;flex-shrink:0">\${i+1}</div>\` : ''}
+                <div class="avatar" style="width:42px;height:42px;font-size:15px">\${(s.name||'U').slice(0,2).toUpperCase()}</div>
+                <div style="flex:1;min-width:0">
+                  <div style="font-weight:700;font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">\${s.name}</div>
+                  <div style="font-size:12px;color:var(--sub)">\${s.email}</div>
+                  <div style="font-size:12px;color:var(--sub)">\${s.department||'N/A'}</div>
+                </div>
+              </div>
+              <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;font-size:12px;margin-bottom:12px">
+                <div style="background:rgba(99,102,241,0.08);border-radius:8px;padding:8px;text-align:center">
+                  <div style="font-size:18px;font-weight:800;color:var(--accent)">\${s.project_count||0}</div>
+                  <div style="color:var(--sub)">Projects</div>
+                </div>
+                <div style="background:rgba(16,185,129,0.08);border-radius:8px;padding:8px;text-align:center">
+                  <div style="font-size:18px;font-weight:800;color:#10b981">\${s.update_count||0}</div>
+                  <div style="color:var(--sub)">Updates</div>
+                </div>
+                <div style="background:rgba(139,92,246,0.08);border-radius:8px;padding:8px;text-align:center">
+                  <div style="font-size:18px;font-weight:800;color:\${scoreColor}">\${score}</div>
+                  <div style="color:var(--sub)">Score</div>
+                </div>
+              </div>
+              <div style="margin-bottom:8px">
+                <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px">
+                  <span style="color:var(--sub)">Productivity</span>
+                  <span style="font-weight:600;color:\${scoreColor}">\${score}%</span>
+                </div>
+                <div class="progress-bar">
+                  <div style="height:100%;width:\${score}%;background:\${scoreColor};border-radius:4px;transition:width 0.5s"></div>
+                </div>
+              </div>
+              <div style="display:flex;align-items:center;justify-content:space-between">
+                \${s.update_count > 5 ? '<span class="badge badge-approved">🔥 Very Active</span>' : s.update_count > 2 ? '<span class="badge badge-info">👍 Active</span>' : '<span class="badge badge-pending">⚡ Needs Updates</span>'}
+                <span style="font-size:11px;color:var(--sub)">Since \${dayjs(s.created_at).format('MMM YYYY')}</span>
               </div>
             </div>
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:13px">
-              <div style="background:rgba(99,102,241,0.08);border-radius:8px;padding:8px;text-align:center">
-                <div style="font-size:20px;font-weight:800;color:var(--accent)">\${s.project_count||0}</div>
-                <div style="color:var(--sub)">Projects</div>
-              </div>
-              <div style="background:rgba(16,185,129,0.08);border-radius:8px;padding:8px;text-align:center">
-                <div style="font-size:20px;font-weight:800;color:#10b981">\${s.update_count||0}</div>
-                <div style="color:var(--sub)">Updates</div>
-              </div>
-            </div>
-            <div style="margin-top:10px;text-align:center">
-              \${s.update_count > 5 ? '<span class="badge badge-approved">🔥 Very Active</span>' : s.update_count > 2 ? '<span class="badge badge-info">👍 Active</span>' : '<span class="badge badge-pending">⚡ Needs Updates</span>'}
-            </div>
-          </div>
-        \`).join('') || '<div class="empty-state card"><i class="fas fa-users"></i><h3>No students found</h3></div>'}
+          \`;
+        }).join('') || '<div class="empty-state card"><i class="fas fa-users"></i><h3>No students found</h3></div>'}
       </div>
     </div>
   \`;
@@ -1413,6 +1635,209 @@ function renderAnalytics() {
           <span>Less</span>
           \${[0,1,2,3,4].map(i => \`<div class="heatmap-cell" style="background:\${i===0?'var(--border)':['#c7d2fe','#a5b4fc','#818cf8','#6366f1'][i-1]}"></div>\`).join('')}
           <span>More</span>
+        </div>
+      </div>
+    </div>
+  \`;
+}
+
+// ── SEARCH VIEW ────────────────────────────────────────────────────────────────
+function renderSearch() {
+  const results = state.searchResults;
+  const q = state.searchQuery || '';
+  return \`
+    <div class="fade-in">
+      <h1 style="font-size:22px;font-weight:800;margin-bottom:20px"><i class="fas fa-search" style="color:var(--accent)"></i> Search</h1>
+      <div style="position:relative;margin-bottom:24px">
+        <input id="search-input" type="text" placeholder="Search projects, updates, descriptions..." 
+          value="\${q}" 
+          oninput="handleSearch(this.value)"
+          style="padding-left:44px;font-size:15px;height:48px">
+        <i class="fas fa-search" style="position:absolute;left:16px;top:50%;transform:translateY(-50%);color:var(--sub)"></i>
+        \${q ? \`<button onclick="clearSearch()" style="position:absolute;right:12px;top:50%;transform:translateY(-50%);border:none;background:transparent;cursor:pointer;color:var(--sub);font-size:16px">✕</button>\` : ''}
+      </div>
+      \${!results && !q ? \`
+        <div class="empty-state card">
+          <i class="fas fa-search"></i>
+          <h3>Search everything</h3>
+          <p>Find projects, progress updates, and more</p>
+        </div>
+      \` : results ? \`
+        <div>
+          \${results.projects?.length > 0 ? \`
+            <h3 style="font-size:15px;font-weight:700;margin-bottom:12px"><i class="fas fa-folder" style="color:var(--accent)"></i> Projects (\${results.projects.length})</h3>
+            \${results.projects.map(p => \`
+              <div class="card" style="margin-bottom:10px;cursor:pointer" onclick="openProjectDetail(\${p.id})">
+                <div style="display:flex;align-items:center;justify-content:space-between">
+                  <div>
+                    <div style="font-weight:700">\${highlightText(p.title, q)}</div>
+                    <div style="font-size:13px;color:var(--sub);margin-top:2px">\${highlightText(p.description?.slice(0,100), q)}...</div>
+                    <div style="font-size:12px;color:var(--sub);margin-top:4px"><i class="fas fa-user"></i> \${p.owner_name}</div>
+                  </div>
+                  <span class="badge badge-\${p.status}">\${p.status}</span>
+                </div>
+              </div>
+            \`).join('')}
+          \` : ''}
+          \${results.updates?.length > 0 ? \`
+            <h3 style="font-size:15px;font-weight:700;margin:20px 0 12px"><i class="fas fa-edit" style="color:var(--accent)"></i> Updates (\${results.updates.length})</h3>
+            \${results.updates.map(u => \`
+              <div class="card" style="margin-bottom:10px">
+                <div style="display:flex;gap:10px;align-items:flex-start">
+                  <div class="avatar" style="width:32px;height:32px;font-size:12px">\${(u.author_name||'U').slice(0,2).toUpperCase()}</div>
+                  <div style="flex:1">
+                    <div style="font-size:13px;font-weight:600">\${u.author_name} <span style="color:var(--sub);font-weight:400">in \${u.project_title}</span></div>
+                    <div style="font-size:14px;margin-top:4px">\${highlightText(u.message?.slice(0,150), q)}</div>
+                    <div style="font-size:12px;color:var(--sub);margin-top:4px">\${dayjs(u.created_at).fromNow()} • \${u.progress_percentage}% progress</div>
+                  </div>
+                </div>
+              </div>
+            \`).join('')}
+          \` : ''}
+          \${(!results.projects?.length && !results.updates?.length) ? \`
+            <div class="empty-state card">
+              <i class="fas fa-search-minus"></i>
+              <h3>No results for "\${q}"</h3>
+              <p>Try different keywords</p>
+            </div>
+          \` : ''}
+        </div>
+      \` : '<div style="display:flex;justify-content:center;padding:40px"><div class="spinner"></div></div>'}
+    </div>
+  \`;
+}
+
+// ── PROFILE VIEW ────────────────────────────────────────────────────────────────
+function renderProfile() {
+  const u = state.user;
+  const productivity = state.productivity;
+  const colors = ['#6366f1','#10b981','#f59e0b','#ef4444','#8b5cf6','#06b6d4','#ec4899','#84cc16'];
+  const currentColor = u?.avatar_color || '#6366f1';
+  const initials = u?.name?.split(' ').map(n=>n[0]).join('').toUpperCase().slice(0,2) || 'U';
+  return \`
+    <div class="fade-in">
+      <h1 style="font-size:22px;font-weight:800;margin-bottom:24px"><i class="fas fa-user-circle" style="color:var(--accent)"></i> My Profile</h1>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:20px">
+        <div>
+          <div class="card" style="margin-bottom:16px">
+            <div style="display:flex;align-items:center;gap:16px;margin-bottom:20px">
+              <div style="width:64px;height:64px;border-radius:16px;background:\${currentColor};display:flex;align-items:center;justify-content:center;font-size:22px;font-weight:800;color:white">\${initials}</div>
+              <div>
+                <div style="font-size:18px;font-weight:800">\${u?.name}</div>
+                <div style="font-size:13px;color:var(--sub)">\${u?.email}</div>
+                <span class="badge badge-info" style="margin-top:4px">\${u?.role}</span>
+              </div>
+            </div>
+            <form onsubmit="saveProfile(event)">
+              <div style="margin-bottom:14px">
+                <label style="font-size:13px;font-weight:600;display:block;margin-bottom:6px">Full Name</label>
+                <input id="prof-name" value="\${u?.name||''}" required>
+              </div>
+              <div style="margin-bottom:14px">
+                <label style="font-size:13px;font-weight:600;display:block;margin-bottom:6px">Department</label>
+                <input id="prof-dept" value="\${u?.department||''}" placeholder="e.g. Computer Science">
+              </div>
+              <div style="margin-bottom:14px">
+                <label style="font-size:13px;font-weight:600;display:block;margin-bottom:6px">Bio</label>
+                <textarea id="prof-bio" rows="2" placeholder="Tell us about yourself...">\${u?.bio||''}</textarea>
+              </div>
+              <div style="margin-bottom:18px">
+                <label style="font-size:13px;font-weight:600;display:block;margin-bottom:8px">Avatar Color</label>
+                <div style="display:flex;gap:8px;flex-wrap:wrap">
+                  \${colors.map(c => \`
+                    <div onclick="selectAvatarColor('\${c}')" id="color-\${c.slice(1)}" 
+                      style="width:30px;height:30px;border-radius:50%;background:\${c};cursor:pointer;border:3px solid \${c===currentColor?'white':'transparent'};box-shadow:\${c===currentColor?'0 0 0 3px '+c:'none'};transition:all 0.2s"></div>
+                  \`).join('')}
+                </div>
+              </div>
+              <button type="submit" class="btn btn-primary" style="width:100%;justify-content:center">
+                <i class="fas fa-save"></i> Save Profile
+              </button>
+              <div id="prof-msg" style="margin-top:10px;font-size:13px;text-align:center"></div>
+            </form>
+          </div>
+          <div class="card">
+            <h3 style="font-weight:700;margin-bottom:16px"><i class="fas fa-lock" style="color:var(--accent)"></i> Change Password</h3>
+            <form onsubmit="changePassword(event)">
+              <div style="margin-bottom:12px">
+                <label style="font-size:13px;font-weight:600;display:block;margin-bottom:6px">Current Password</label>
+                <input id="pw-current" type="password" placeholder="••••••••">
+              </div>
+              <div style="margin-bottom:12px">
+                <label style="font-size:13px;font-weight:600;display:block;margin-bottom:6px">New Password</label>
+                <input id="pw-new" type="password" placeholder="••••••••" minlength="6">
+              </div>
+              <div style="margin-bottom:16px">
+                <label style="font-size:13px;font-weight:600;display:block;margin-bottom:6px">Confirm New Password</label>
+                <input id="pw-confirm" type="password" placeholder="••••••••">
+              </div>
+              <button type="submit" class="btn btn-outline" style="width:100%;justify-content:center">
+                <i class="fas fa-key"></i> Update Password
+              </button>
+              <div id="pw-msg" style="margin-top:10px;font-size:13px;text-align:center"></div>
+            </form>
+          </div>
+        </div>
+        <div>
+          <div class="card" style="margin-bottom:16px">
+            <h3 style="font-weight:700;margin-bottom:16px"><i class="fas fa-chart-line" style="color:var(--accent)"></i> Productivity Score</h3>
+            \${productivity ? \`
+              <div style="text-align:center;margin-bottom:20px">
+                <div style="font-size:56px;font-weight:900;color:\${productivity.score>=70?'#10b981':productivity.score>=40?'#f59e0b':'#ef4444'}">\${productivity.score}</div>
+                <div style="font-size:14px;color:var(--sub)">out of 100</div>
+                <div style="margin-top:8px">
+                  \${productivity.score >= 80 ? '<span class="badge badge-approved">🔥 Outstanding</span>' :
+                    productivity.score >= 60 ? '<span class="badge badge-approved">✅ Good</span>' :
+                    productivity.score >= 40 ? '<span class="badge badge-info">📈 Average</span>' :
+                    '<span class="badge badge-pending">⚡ Needs Improvement</span>'}
+                </div>
+              </div>
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+                \${[
+                  ['fas fa-edit','#6366f1','Updates (7d)', productivity.updates7],
+                  ['fas fa-calendar','#10b981','Updates (30d)', productivity.updates30],
+                  ['fas fa-tasks','#f59e0b','Tasks Done', productivity.tasksCompleted],
+                  ['fas fa-fire','#ef4444','Streak Days', productivity.streakDays],
+                ].map(([icon,color,label,val]) => \`
+                  <div style="background:rgba(99,102,241,0.06);border-radius:10px;padding:12px;text-align:center">
+                    <i class="\${icon}" style="color:\${color};font-size:18px;margin-bottom:6px"></i>
+                    <div style="font-size:22px;font-weight:800">\${val}</div>
+                    <div style="font-size:11px;color:var(--sub)">\${label}</div>
+                  </div>
+                \`).join('')}
+              </div>
+              <div style="margin-top:14px">
+                <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:6px">
+                  <span style="color:var(--sub)">Avg Progress per Update</span>
+                  <span style="font-weight:700">\${productivity.avgProgress}%</span>
+                </div>
+                <div class="progress-bar" style="height:10px">
+                  <div class="progress-fill" style="width:\${productivity.avgProgress}%"></div>
+                </div>
+              </div>
+            \` : '<div style="text-align:center;padding:20px"><div class="spinner" style="margin:0 auto"></div></div>'}
+          </div>
+          <div class="card">
+            <h3 style="font-weight:700;margin-bottom:14px"><i class="fas fa-info-circle" style="color:var(--accent)"></i> Account Info</h3>
+            <div style="font-size:14px;display:flex;flex-direction:column;gap:10px">
+              <div style="display:flex;justify-content:space-between;padding-bottom:8px;border-bottom:1px solid var(--border)">
+                <span style="color:var(--sub)">Role</span>
+                <span class="badge badge-info">\${u?.role}</span>
+              </div>
+              <div style="display:flex;justify-content:space-between;padding-bottom:8px;border-bottom:1px solid var(--border)">
+                <span style="color:var(--sub)">Member since</span>
+                <span>\${dayjs(u?.created_at).format('MMM D, YYYY')}</span>
+              </div>
+              <div style="display:flex;justify-content:space-between;padding-bottom:8px;border-bottom:1px solid var(--border)">
+                <span style="color:var(--sub)">Total Projects</span>
+                <span style="font-weight:700">\${(state.projects||[]).length}</span>
+              </div>
+              <div style="display:flex;justify-content:space-between">
+                <span style="color:var(--sub)">Active Projects</span>
+                <span style="font-weight:700;color:#10b981">\${(state.projects||[]).filter(p=>p.status==='approved').length}</span>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -1573,6 +1998,48 @@ function renderModal() {
         </div>
       </form>
     \`;
+  } else if (m.type === 'edit-project') {
+    const p = state.currentProject;
+    const techStack = safeJSON(p?.tech_stack, []);
+    const teamMembers = safeJSON(p?.team_members, []);
+    content = \`
+      <h2 style="font-size:20px;font-weight:800;margin-bottom:20px"><i class="fas fa-edit" style="color:var(--accent)"></i> Edit Project</h2>
+      <form onsubmit="updateProject(event)">
+        <div style="margin-bottom:14px">
+          <label style="font-size:13px;font-weight:600;display:block;margin-bottom:6px">Project Title *</label>
+          <input id="ep-title" value="\${p?.title||''}" required>
+        </div>
+        <div style="margin-bottom:14px">
+          <label style="font-size:13px;font-weight:600;display:block;margin-bottom:6px">Description *</label>
+          <textarea id="ep-desc" rows="3" required>\${p?.description||''}</textarea>
+        </div>
+        <div style="margin-bottom:14px">
+          <label style="font-size:13px;font-weight:600;display:block;margin-bottom:6px">Tech Stack (comma-separated)</label>
+          <input id="ep-tech" value="\${techStack.join(', ')}">
+        </div>
+        <div style="margin-bottom:14px">
+          <label style="font-size:13px;font-weight:600;display:block;margin-bottom:6px">Team Members (name:email, comma-separated)</label>
+          <input id="ep-team" value="\${teamMembers.map(m => m.name+(m.email?':'+m.email:'')).join(', ')}">
+        </div>
+        <div style="margin-bottom:14px">
+          <label style="font-size:13px;font-weight:600;display:block;margin-bottom:6px">Expected Completion</label>
+          <input id="ep-date" type="date" value="\${p?.expected_completion?.slice(0,10)||''}">
+        </div>
+        <div style="margin-bottom:14px">
+          <label style="font-size:13px;font-weight:600;display:block;margin-bottom:6px">GitHub URL</label>
+          <input id="ep-github" value="\${p?.github_url||''}" placeholder="https://github.com/...">
+        </div>
+        <div style="margin-bottom:20px">
+          <label style="font-size:13px;font-weight:600;display:block;margin-bottom:6px">Overall Progress: <span id="ep-prog-val">\${p?.completion_percentage||0}</span>%</label>
+          <input type="range" id="ep-progress" min="0" max="100" value="\${p?.completion_percentage||0}" oninput="document.getElementById('ep-prog-val').textContent=this.value" style="width:100%;accent-color:var(--accent)">
+        </div>
+        <div style="display:flex;gap:10px">
+          <button type="submit" class="btn btn-primary" style="flex:1;justify-content:center"><i class="fas fa-save"></i> Save Changes</button>
+          <button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+        </div>
+        <div id="modal-error" style="color:#ef4444;font-size:13px;margin-top:10px;text-align:center"></div>
+      </form>
+    \`;
   }
   return \`
     <div class="modal-overlay" onclick="handleOverlayClick(event)">
@@ -1598,6 +2065,12 @@ function attachEvents() {
       state.timelineProject = firstProject.id;
       loadProjectTimeline(firstProject.id);
     }
+  }
+  if (state.view === 'profile' && !state.productivity) {
+    loadProductivity();
+  }
+  if (state.view === 'search' && state.searchQuery?.length >= 2 && !state.searchResults) {
+    handleSearch(state.searchQuery);
   }
   // Init mood selection
   selectMood('neutral');
@@ -1691,6 +2164,216 @@ function closeModal() {
 function setReviewFilter(f) {
   state.reviewFilter = f;
   render();
+}
+
+function setProjectFilter(f) {
+  state.projectFilter = f;
+  render();
+}
+
+// Search
+let searchTimer = null;
+function handleSearch(q) {
+  state.searchQuery = q;
+  state.searchResults = null;
+  if (searchTimer) clearTimeout(searchTimer);
+  if (!q || q.length < 2) { render(); return; }
+  render();
+  searchTimer = setTimeout(async () => {
+    try {
+      const res = await api.get('/search?q=' + encodeURIComponent(q));
+      state.searchResults = res;
+      render();
+    } catch(e) { state.searchResults = { projects:[], updates:[] }; render(); }
+  }, 400);
+}
+
+function clearSearch() {
+  state.searchQuery = '';
+  state.searchResults = null;
+  render();
+}
+
+function highlightText(text, q) {
+  if (!text || !q) return text || '';
+  // Escape regex special chars without using {} in the pattern (avoids template literal parse issues)
+  const escaped = q.split('').map(c => '\\\\^$.|?*+()[]'.includes(c) ? '\\\\' + c : c).join('');
+  try {
+    const re = new RegExp('(' + escaped + ')', 'gi');
+    return text.replace(re, '<mark style="background:#fef08a;border-radius:2px;padding:0 2px">$1</mark>');
+  } catch { return text; }
+}
+
+// Avatar color picker
+function selectAvatarColor(color) {
+  state.selectedAvatarColor = color;
+  document.querySelectorAll('[id^="color-"]').forEach(el => {
+    const c = '#' + el.id.slice(6);
+    el.style.border = '3px solid transparent';
+    el.style.boxShadow = 'none';
+  });
+  const el = document.getElementById('color-' + color.slice(1));
+  if (el) { el.style.border = '3px solid white'; el.style.boxShadow = '0 0 0 3px ' + color; }
+}
+
+// Save profile
+async function saveProfile(e) {
+  e.preventDefault();
+  const btn = e.target.querySelector('button[type=submit]');
+  if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Saving...'; }
+  try {
+    await api.put('/profile', {
+      name: document.getElementById('prof-name').value,
+      department: document.getElementById('prof-dept').value,
+      bio: document.getElementById('prof-bio').value,
+      avatar_color: state.selectedAvatarColor || state.user?.avatar_color,
+    });
+    state.user = await api.get('/auth/me');
+    const msg = document.getElementById('prof-msg');
+    if (msg) { msg.style.color = '#10b981'; msg.textContent = '✅ Profile updated successfully!'; }
+    render();
+  } catch(err) {
+    const msg = document.getElementById('prof-msg');
+    if (msg) { msg.style.color = '#ef4444'; msg.textContent = err.message; }
+  } finally {
+    if (btn) { btn.disabled = false; btn.innerHTML = '<i class="fas fa-save"></i> Save Profile'; }
+  }
+}
+
+// Change password
+async function changePassword(e) {
+  e.preventDefault();
+  const np = document.getElementById('pw-new').value;
+  const cp = document.getElementById('pw-confirm').value;
+  const msg = document.getElementById('pw-msg');
+  if (np !== cp) { msg.style.color = '#ef4444'; msg.textContent = 'Passwords do not match'; return; }
+  try {
+    await api.put('/profile/password', {
+      current_password: document.getElementById('pw-current').value,
+      new_password: np,
+    });
+    msg.style.color = '#10b981'; msg.textContent = '✅ Password changed successfully!';
+    e.target.reset();
+  } catch(err) { msg.style.color = '#ef4444'; msg.textContent = err.message; }
+}
+
+// Update project
+async function updateProject(e) {
+  e.preventDefault();
+  try {
+    const p = state.currentProject;
+    const techStack = document.getElementById('ep-tech').value.split(',').map(s=>s.trim()).filter(Boolean);
+    const teamRaw = document.getElementById('ep-team').value;
+    const teamMembers = teamRaw.split(',').map(s => {
+      const parts = s.trim().split(':');
+      return { name: parts[0]?.trim(), email: parts[1]?.trim() || '' };
+    }).filter(m => m.name);
+    await api.put('/projects/' + p.id, {
+      title: document.getElementById('ep-title').value,
+      description: document.getElementById('ep-desc').value,
+      tech_stack: techStack,
+      team_members: teamMembers,
+      expected_completion: document.getElementById('ep-date').value,
+      github_url: document.getElementById('ep-github').value || null,
+      completion_percentage: parseInt(document.getElementById('ep-progress').value),
+    });
+    closeModal();
+    await openProjectDetail(p.id);
+    await refreshProjects();
+  } catch(err) {
+    const el = document.getElementById('modal-error');
+    if (el) el.textContent = err.message;
+  }
+}
+
+// Delete project
+async function deleteProject(id) {
+  if (!confirm('Delete this project and all its updates? This cannot be undone.')) return;
+  try {
+    await api.delete('/projects/' + id);
+    await refreshProjects();
+    navigate('projects');
+  } catch(err) { alert(err.message); }
+}
+
+// Bulk approve
+async function bulkApproveAll() {
+  const pending = (state.projects||[]).filter(p => p.status === 'pending');
+  if (!pending.length) return;
+  if (!confirm(\`Approve all \${pending.length} pending projects?\`)) return;
+  try {
+    await api.post('/projects/bulk-approve', { ids: pending.map(p => p.id) });
+    await refreshProjects();
+    render();
+    alert(\`✅ \${pending.length} project(s) approved!\`);
+  } catch(err) { alert(err.message); }
+}
+
+// Print/Export project report
+async function printProjectReport(id) {
+  try {
+    const report = await api.get('/projects/' + id + '/report');
+    const p = report.project;
+    const techStack = safeJSON(p.tech_stack, []);
+    const teamMembers = safeJSON(p.team_members, []);
+    const w = window.open('', '_blank');
+    w.document.write(\`
+      <!DOCTYPE html><html><head><title>Project Report - \${p.title}</title>
+      <style>
+        body{font-family:Arial,sans-serif;max-width:800px;margin:40px auto;padding:20px;color:#1e293b}
+        h1{color:#6366f1;border-bottom:3px solid #6366f1;padding-bottom:10px}
+        h2{color:#475569;margin-top:30px;border-bottom:1px solid #e2e8f0;padding-bottom:6px}
+        .badge{display:inline-block;padding:3px 10px;border-radius:20px;font-size:12px;font-weight:700}
+        .badge-approved{background:#d1fae5;color:#065f46} .badge-pending{background:#fef3c7;color:#92400e} .badge-rejected{background:#fee2e2;color:#991b1b}
+        .info-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:20px}
+        .info-item{background:#f8fafc;padding:10px;border-radius:8px}
+        .info-item span{color:#64748b;font-size:12px;display:block}
+        .update-card{border:1px solid #e2e8f0;border-radius:8px;padding:14px;margin-bottom:10px}
+        .task-item{padding:6px 10px;border-radius:6px;margin-bottom:6px;background:#f8fafc;font-size:13px}
+        .completed{text-decoration:line-through;color:#94a3b8}
+        .tag{display:inline-block;background:#ede9fe;color:#6366f1;padding:2px 8px;border-radius:4px;font-size:12px;margin:2px}
+        .progress-bar{background:#e2e8f0;height:10px;border-radius:5px;overflow:hidden}
+        .progress-fill{height:100%;background:linear-gradient(90deg,#6366f1,#8b5cf6);border-radius:5px}
+        @media print{body{margin:0}}
+      </style></head><body>
+      <div style="display:flex;align-items:center;gap:12px;margin-bottom:10px">
+        <div style="width:40px;height:40px;background:linear-gradient(135deg,#6366f1,#8b5cf6);border-radius:10px;display:flex;align-items:center;justify-content:center;color:white;font-weight:800;font-size:18px">P</div>
+        <div><div style="font-size:11px;color:#64748b">ProjectFlow</div><div style="font-size:13px;font-weight:700">Project Report — Generated \${new Date().toLocaleDateString()}</div></div>
+      </div>
+      <h1>\${p.title}</h1>
+      <p style="color:#64748b">\${p.description}</p>
+      <div class="info-grid">
+        <div class="info-item"><span>Status</span><span class="badge badge-\${p.status}">\${p.status}</span></div>
+        <div class="info-item"><span>Completion</span><strong>\${p.completion_percentage||0}%</strong></div>
+        <div class="info-item"><span>Student</span><strong>\${p.owner_name}</strong></div>
+        <div class="info-item"><span>Department</span>\${p.department||'N/A'}</div>
+        <div class="info-item"><span>Due Date</span>\${p.expected_completion}</div>
+        <div class="info-item"><span>Team</span>\${teamMembers.map(m=>m.name).join(', ')}</div>
+      </div>
+      <div style="margin-bottom:6px"><strong>Tech Stack:</strong></div>
+      <div style="margin-bottom:20px">\${techStack.map(t=>\`<span class="tag">\${t}</span>\`).join('')}</div>
+      <div class="progress-bar" style="margin-bottom:20px"><div class="progress-fill" style="width:\${p.completion_percentage||0}%"></div></div>
+      <h2>📋 Daily Updates (\${report.updates.length})</h2>
+      \${report.updates.map(u => \`
+        <div class="update-card">
+          <div style="display:flex;justify-content:space-between;margin-bottom:6px">
+            <strong>\${u.author_name}</strong>
+            <span style="color:#6366f1;font-weight:700">\${u.progress_percentage}%</span>
+          </div>
+          <div style="font-size:12px;color:#64748b;margin-bottom:8px">\${new Date(u.created_at).toLocaleDateString()}</div>
+          <p style="margin:0">\${u.message}</p>
+        </div>
+      \`).join('')}
+      <h2>✅ Tasks (\${report.tasks.length})</h2>
+      \${report.tasks.map(t=>\`<div class="task-item \${t.status==='completed'?'completed':''}">\${t.status==='completed'?'✅':'⏳'} \${t.title} <span style="float:right;color:#64748b;font-size:11px">\${t.priority}</span></div>\`).join('')}
+      <h2>💬 Teacher Comments (\${report.comments.length})</h2>
+      \${report.comments.map(c=>\`<div style="border-left:3px solid #6366f1;padding:8px 12px;margin-bottom:8px;font-size:13px"><strong>\${c.author_name}:</strong> \${c.message}</div>\`).join('')}
+      <div style="margin-top:40px;text-align:center;color:#94a3b8;font-size:12px;border-top:1px solid #e2e8f0;padding-top:16px">Generated by ProjectFlow • \${new Date().toLocaleString()}</div>
+      <script>window.onload=()=>{window.print()}</script>
+      </body></html>
+    \`);
+    w.document.close();
+  } catch(err) { alert('Could not generate report: ' + err.message); }
 }
 
 function selectMood(mood) {
@@ -2022,6 +2705,14 @@ async function loadAnalytics() {
 
 async function loadStudents() {
   state.students = await api.get('/students');
+}
+
+async function loadProductivity() {
+  if (!state.user) return;
+  try {
+    state.productivity = await api.get('/productivity/' + state.user.id);
+    if (state.view === 'profile') render();
+  } catch(e) { console.warn('Productivity load failed', e); }
 }
 
 // ─────────────────────────────── HELPERS ──────────────────────────────────────
