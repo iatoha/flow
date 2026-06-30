@@ -16,8 +16,10 @@ app.use('/api/auth',          require('./routes/auth'));
 app.use('/api/projects',      require('./routes/projects'));
 app.use('/api/updates',       require('./routes/updates'));
 app.use('/api/tasks',         require('./routes/tasks'));
-app.use('/api/notifications', require('./routes/notifications'));
-app.use('/api',               require('./routes/analytics')); // analytics, students, profile, search, productivity
+app.use('/api/notifications',  require('./routes/notifications'));
+app.use('/api/announcements',  require('./routes/announcements'));
+app.use('/api/grades',         require('./routes/grades'));
+app.use('/api',                require('./routes/analytics')); // analytics, students, profile, search, productivity
 
 // ── Serve React build in production ──────────────────────────────────────────
 if (process.env.NODE_ENV === 'production') {

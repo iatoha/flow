@@ -6,6 +6,8 @@ const Update = require('./models/Update');
 const Comment = require('./models/Comment');
 const Task = require('./models/Task');
 const Notification = require('./models/Notification');
+const Announcement = require('./models/Announcement');
+const Grade = require('./models/Grade');
 
 async function seed() {
   console.log('🌱 Connecting to MongoDB...');
@@ -17,6 +19,7 @@ async function seed() {
     User.deleteMany({}), Project.deleteMany({}),
     Update.deleteMany({}), Comment.deleteMany({}),
     Task.deleteMany({}), Notification.deleteMany({}),
+    Announcement.deleteMany({}), Grade.deleteMany({}),
   ]);
   console.log('🗑️  Cleared existing data');
 
@@ -108,6 +111,21 @@ async function seed() {
     { user: teacher._id, title: 'New Update Posted',  message: 'Alice Chen posted a progress update on Smart Campus.', type: 'info' },
   ]);
   console.log('🔔 Notifications created');
+
+  // ── Announcements ────────────────────────────────────────────────────────────
+  await Announcement.create([
+    { title: '📅 Mid-Semester Project Review', content: 'All students must present their current project status by July 15th. Prepare a 5-minute demo showing your progress. Make sure your GitHub is updated.', author: teacher._id, priority: 'urgent', pinned: true },
+    { title: '🏆 Best Project Award', content: 'The top 3 projects this semester will receive certificates and bonus marks. Judging criteria: innovation, technical depth, and presentation quality.', author: teacher._id, priority: 'normal', pinned: false },
+    { title: '📚 Resource Library Updated', content: 'New learning resources have been added to the portal including React 18 docs, MongoDB Atlas guides, and Node.js best practices.', author: admin._id, priority: 'low', pinned: false },
+  ]);
+  console.log('📢 Announcements created');
+
+  // ── Grades ───────────────────────────────────────────────────────────────────
+  await Grade.create([
+    { project: p1._id, student: alice._id, gradedBy: teacher._id, score: 88, feedback: 'Excellent work on the authentication module. The UI is clean and responsive. Consider adding unit tests for better code coverage.', criteria: { innovation: 9, technical: 8, presentation: 9, teamwork: 9, documentation: 8 } },
+    { project: p2._id, student: charlie._id, gradedBy: teacher._id, score: 75, feedback: 'Good integration with OpenAI API. The quiz feature is creative. Needs better error handling and loading states.', criteria: { innovation: 9, technical: 7, presentation: 7, teamwork: 7, documentation: 6 } },
+  ]);
+  console.log('📝 Grades created');
 
   console.log('\n🎉 Seed complete! Demo accounts:');
   console.log('   👩‍🏫 Teacher : teacher@demo.com / password123');
