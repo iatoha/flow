@@ -248,10 +248,21 @@ function AuthPage({ onLogin, onRegister }) {
           </form>
         )}
         <div style={{marginTop:20,padding:16,background:'#f8fafc',borderRadius:10,fontSize:13,color:'#64748b',borderLeft:'3px solid #6366f1'}}>
-          <strong style={{color:'#1e293b'}}>Demo Accounts:</strong><br/>
-          🎓 Teacher: <code>teacher@demo.com</code> / password123<br/>
-          👨‍🎓 Student: <code>alice@demo.com</code> / password123<br/>
-          👨‍🎓 Student: <code>charlie@demo.com</code> / password123
+          <strong style={{color:'#1e293b',display:'block',marginBottom:10}}>⚡ Quick Login:</strong>
+          {[
+            {label:'👩‍🏫 Teacher — Prof. Sarah',email:'teacher@demo.com',pw:'password123',color:'#6366f1'},
+            {label:'👨‍🎓 Student — Alice Chen', email:'alice@demo.com',   pw:'password123',color:'#10b981'},
+            {label:'👨‍🎓 Student — Charlie',    email:'charlie@demo.com',pw:'password123',color:'#8b5cf6'},
+          ].map(acc=>(
+            <button key={acc.email} onClick={async()=>{setErr('');setBusy(true);try{await onLogin(acc.email,acc.pw)}catch(ex){setErr(ex.message)}finally{setBusy(false)}}}
+              className="btn" disabled={busy}
+              style={{display:'block',width:'100%',textAlign:'left',marginBottom:6,padding:'8px 12px',
+                      background:'white',border:`1px solid ${acc.color}20`,borderRadius:8,
+                      color:'#1e293b',fontSize:13,cursor:'pointer',
+                      boxShadow:`0 1px 3px ${acc.color}15`}}>
+              {acc.label} <span style={{color:'#94a3b8',fontSize:11,float:'right'}}>click to login →</span>
+            </button>
+          ))}
         </div>
       </div>
     </div>

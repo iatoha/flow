@@ -64,13 +64,14 @@ const letterGrade = s => s >= 90 ? 'A' : s >= 80 ? 'B' : s >= 70 ? 'C' : s >= 60
 // ══════════════════════════════════════════════════════════════════════════════
 // SEED DATA
 // ══════════════════════════════════════════════════════════════════════════════
-const TEACHER_ID  = uid();
-const ALICE_ID    = uid();
-const BOB_ID      = uid();
-const CHARLIE_ID  = uid();
-const P1_ID = uid(), P2_ID = uid(), P3_ID = uid(), P4_ID = uid(), P5_ID = uid();
-const A1_ID = uid(), A2_ID = uid(), A3_ID = uid();
-const G1_ID = uid(), G2_ID = uid();
+// Fixed IDs so tokens survive server restarts
+const TEACHER_ID  = 'aaa000000001000000000001';
+const ALICE_ID    = 'aaa000000002000000000002';
+const BOB_ID      = 'aaa000000003000000000003';
+const CHARLIE_ID  = 'aaa000000004000000000004';
+const P1_ID = 'bbb000000001000000000001', P2_ID = 'bbb000000002000000000002', P3_ID = 'bbb000000003000000000003', P4_ID = 'bbb000000004000000000004', P5_ID = 'bbb000000005000000000005';
+const A1_ID = 'ccc000000001000000000001', A2_ID = 'ccc000000002000000000002', A3_ID = 'ccc000000003000000000003';
+const G1_ID = 'ddd000000001000000000001', G2_ID = 'ddd000000002000000000002';
 
 DB.users = [
   { _id: TEACHER_ID, name: 'Prof. Sarah Johnson', email: 'teacher@demo.com', password: hashPw('password123'), role: 'teacher', department: 'Computer Science', avatar_color: '#6366f1', bio: 'Senior lecturer in software engineering', createdAt: now() },
