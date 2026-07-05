@@ -70,12 +70,7 @@ JWT_SECRET=your_very_secret_key_here
 NODE_ENV=development
 ```
 
-### 4. Seed demo data (optional but recommended)
-```bash
-npm run seed
-```
-
-### 5. Start development servers
+### 4. Start development servers
 
 **Option A — Run both together:**
 ```bash
@@ -104,8 +99,7 @@ http://localhost:3000
 | Role    | Email               | Password    |
 |---------|---------------------|-------------|
 | 👩‍🏫 Teacher | teacher@demo.com | password123 |
-| 👑 Admin   | admin@demo.com   | password123 |
-| 👨‍🎓 Student | alice@demo.com   | password123 |
+| ‍🎓 Student | alice@demo.com   | password123 |
 | 👨‍🎓 Student | bob@demo.com     | password123 |
 | 👨‍🎓 Student | charlie@demo.com | password123 |
 
@@ -146,7 +140,6 @@ projectflow/
 │   │   │   └── analytics.js
 │   │   ├── middleware/
 │   │   │   └── auth.js       # JWT middleware
-│   │   ├── seed.js           # Demo data seeder
 │   │   └── index.js          # Main server entry
 │   ├── .env                  # Environment variables
 │   └── package.json

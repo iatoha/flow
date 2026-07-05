@@ -19,7 +19,13 @@ const gradeSchema = new mongoose.Schema({
 // Auto-compute letter grade before save
 gradeSchema.pre('save', function (next) {
   const s = this.score;
-  this.letter = s >= 90 ? 'A' : s >= 80 ? 'B' : s >= 70 ? 'C' : s >= 60 ? 'D' : 'F';
+  if (s >= 80) this.letter = 'A+';
+  else if (s >= 70) this.letter = 'A';
+  else if (s >= 60) this.letter = 'A-';
+  else if (s >= 50) this.letter = 'B';
+  else if (s >= 40) this.letter = 'C';
+  else if (s >= 33) this.letter = 'D';
+  else this.letter = 'F';
   next();
 });
 
