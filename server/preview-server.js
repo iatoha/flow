@@ -339,16 +339,66 @@ app.delete('/api/grades/:id', auth, teacherOnly, (req, res) => {
 // ══════════════════════════════════════════════════════════════════════════════
 app.get('/api/analytics', auth, (req, res) => {
   const students = DB.users.filter(u => u.role === 'student');
-  const statsByStatus = ['pending','approved','rejected'].map(s => ({ status: s, count: DB.projects.filter(p => p.status === s).length }));
-  const topStudents = students.map(s => ({
-    _id: s._id, name: s.name,
-    update_count: DB.updates.filter(u => u.author === s._id).length,
-    avg_progress: DB.updates.filter(u => u.author === s._id).reduce((a, u) => a + (u.progress_percentage || 0), 0) / Math.max(1, DB.updates.filter(u => u.author === s._id).length)
+  const now = Date.now();
+  const sevenDaysAgo = now - 7 * 86400000;
+
+  // Per-student stats
+  const studentStats = students.map(s => {
+    const ups = DB.updates.filter(u => u.author === s._id);
+    const recentUps = ups.filter(u => new Date(u.createdAt).getTime() > sevenDaysAgo);
+    const avgProgress = ups.length ? Math.round(ups.reduce((a, u) => a + (u.progress_percentage || 0), 0) / ups.length) : 0;
+    const lastUpdate = ups.sort((a,b) => new Date(b.createdAt)-new Date(a.createdAt))[0]?.createdAt || null;
+    const isActive = recentUps.length > 0;
+    const isAtRisk = !isActive && ups.length === 0;
+    return { ...s, password: undefined, ups, recentUps, avgProgress, lastUpdate, isActive, isAtRisk };
+  });
+
+  const activeStudents = studentStats.filter(s => s.isActive).length;
+  const atRiskStudents = studentStats.filter(s => s.isAtRisk).length;
+  const allProgress = DB.projects.map(p => p.completion_percentage || 0);
+  const avgProjectProgress = allProgress.length ? Math.round(allProgress.reduce((a,b) => a+b, 0) / allProgress.length) : 0;
+
+  const statsByStatus = ['pending','approved','rejected'].map(s => ({
+    status: s, count: DB.projects.filter(p => p.status === s).length
+  })).filter(s => s.count > 0);
+
+  const topStudents = studentStats.map(s => ({
+    id: s._id, _id: s._id, name: s.name,
+    update_count: s.ups.length,
+    avg_progress: s.avgProgress,
   })).sort((a, b) => b.update_count - a.update_count).slice(0, 5);
+
+  const studentProgress = studentStats.map(s => ({
+    id: s._id, name: s.name, department: s.department,
+    progress: s.avgProgress,
+    updates: s.ups.length,
+    last_update: s.lastUpdate,
+    status: s.isAtRisk ? 'At risk' : s.avgProgress >= 70 ? 'On track' : s.recentUps.length > 0 ? 'Active' : 'Slow',
+  }));
+
+  const projectHealth = DB.projects.map(p => {
+    const pUpdates = DB.updates.filter(u => u.project === p._id);
+    const lastUp = pUpdates.sort((a,b) => new Date(b.createdAt)-new Date(a.createdAt))[0];
+    const daysSince = lastUp ? Math.floor((now - new Date(lastUp.createdAt)) / 86400000) : 999;
+    return {
+      id: p._id, title: p.title, status: p.status,
+      progress: p.completion_percentage || 0,
+      owner_name: p.owner_name,
+      health: daysSince < 3 ? 'good' : daysSince < 7 ? 'warning' : 'critical',
+      days_since_update: daysSince,
+    };
+  });
+
   const last30 = Array.from({ length: 30 }, (_, i) => {
-    const d = new Date(Date.now() - (29 - i) * 86400000).toISOString().split('T')[0];
+    const d = new Date(now - (29 - i) * 86400000).toISOString().split('T')[0];
     return { day: d, count: DB.updates.filter(u => u.createdAt?.startsWith(d)).length };
   });
+
+  const recentUpdates = [...DB.updates]
+    .sort((a,b) => new Date(b.createdAt) - new Date(a.createdAt))
+    .slice(0, 10)
+    .map(u => ({ ...u, id: u._id }));
+
   res.json({
     stats: {
       totalProjects: DB.projects.length,
@@ -356,9 +406,17 @@ app.get('/api/analytics', auth, (req, res) => {
       pendingProjects: DB.projects.filter(p => p.status === 'pending').length,
       totalStudents: students.length,
       totalUpdates: DB.updates.length,
+      averageProjectProgress: avgProjectProgress,
+      activeStudents,
+      atRiskStudents,
+      onTrackProjects: DB.projects.filter(p => (p.completion_percentage||0) >= 50).length,
+      completedTasks: DB.tasks.filter(t => t.status === 'completed').length,
     },
     projectsByStatus: statsByStatus,
     topStudents,
+    studentProgress,
+    projectHealth,
+    recentUpdates,
     weeklyActivity: last30,
   });
 });
